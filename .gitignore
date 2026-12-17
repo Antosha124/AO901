@@ -1,0 +1,17 @@
+# Build artifacts
+minivm.exe
+*.exe
+*.o
+*.obj
+*.pdb
+*.ilk
+
+# Downloaded guest Linux binaries (fetched via scripts/prepare_guest.py)
+guest/Image
+guest/*.zip
+guest/*.dtb
+guest/*.bin
+
+# Python cache
+__pycache__/
+*.pyc
