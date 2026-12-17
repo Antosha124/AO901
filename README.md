@@ -68,6 +68,8 @@ python scripts/prepare_guest.py --mem 64
 
 ### 4. Интерактивный запуск
 
+Запустите `run.bat` или сам `minivm.exe` двойным кликом (при запуске без аргументов `minivm.exe` автоматически находит `guest\Image` и `guest\rv32.dtb`, а при их отсутствии запускает `scripts\prepare_guest.py`), либо вручную из PowerShell / Windows Terminal:
+
 ```powershell
 .\minivm.exe --kernel guest/Image --dtb guest/rv32.dtb --mem 64
 ```

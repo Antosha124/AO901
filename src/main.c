@@ -162,6 +162,87 @@ static bool load_dtb_file(rv32_vm_t *vm, const char *path, uint32_t min_off, uin
     return true;
 }
 
+static bool file_exists(const char *path) {
+    DWORD attr = GetFileAttributesA(path);
+    return (attr != INVALID_FILE_ATTRIBUTES) && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static bool is_own_console_window(void) {
+    DWORD pids[2] = {0, 0};
+    return GetConsoleProcessList(pids, 2) == 1;
+}
+
+static void pause_if_own_console(void) {
+    if (!is_own_console_window()) {
+        return;
+    }
+    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    if (hin != INVALID_HANDLE_VALUE && GetConsoleMode(hin, &mode)) {
+        SetConsoleMode(hin, mode | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
+    }
+    fprintf(stderr, "\nPress Enter to close...");
+    fflush(stderr);
+    int ch;
+    while ((ch = getchar()) != '\n' && ch != EOF) {
+    }
+}
+
+static void get_exe_dir(char *out_dir, size_t cap) {
+    DWORD n = GetModuleFileNameA(NULL, out_dir, (DWORD)cap);
+    if (n == 0 || n >= cap) {
+        snprintf(out_dir, cap, ".");
+        return;
+    }
+    char *last_sep = strrchr(out_dir, '\\');
+    char *last_fwd = strrchr(out_dir, '/');
+    if (last_fwd && (!last_sep || last_fwd > last_sep)) {
+        last_sep = last_fwd;
+    }
+    if (last_sep) {
+        *last_sep = '\0';
+    } else {
+        snprintf(out_dir, cap, ".");
+    }
+}
+
+static bool resolve_default_guest(uint32_t mem_mb, char *kernel_buf, size_t kcap,
+                                  char *dtb_buf, size_t dcap) {
+    char exe_dir[MAX_PATH];
+    get_exe_dir(exe_dir, sizeof(exe_dir));
+
+    /* Check current working directory first, then executable directory */
+    if (file_exists("guest\\Image") && file_exists("guest\\rv32.dtb")) {
+        snprintf(kernel_buf, kcap, "guest\\Image");
+        snprintf(dtb_buf, dcap, "guest\\rv32.dtb");
+        return true;
+    }
+
+    snprintf(kernel_buf, kcap, "%s\\guest\\Image", exe_dir);
+    snprintf(dtb_buf, dcap, "%s\\guest\\rv32.dtb", exe_dir);
+    if (file_exists(kernel_buf) && file_exists(dtb_buf)) {
+        return true;
+    }
+
+    /* Try auto-preparing guest assets via scripts/prepare_guest.py if available */
+    char prep_script[MAX_PATH * 2];
+    snprintf(prep_script, sizeof(prep_script), "%s\\scripts\\prepare_guest.py", exe_dir);
+    if (file_exists(prep_script)) {
+        char guest_dir[MAX_PATH * 2];
+        char cmd[MAX_PATH * 5];
+        snprintf(guest_dir, sizeof(guest_dir), "%s\\guest", exe_dir);
+        fprintf(stderr, "[minivm] Guest image not found. Running prepare_guest.py...\n");
+        snprintf(cmd, sizeof(cmd), "python \"%s\" --mem %u --dir \"%s\"",
+                 prep_script, mem_mb, guest_dir);
+        int rc = system(cmd);
+        if (rc == 0 && file_exists(kernel_buf) && file_exists(dtb_buf)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "AO901 minivm - Native Windows RV32IMA RISC-V Linux Console VM\n"
@@ -186,20 +267,23 @@ int main(int argc, char **argv) {
     const char *dtb_path = NULL;
     uint32_t mem_mb = RV32_DEFAULT_MEM_MB;
     int run_selftest = 0;
+    char auto_kernel[MAX_PATH * 2];
+    char auto_dtb[MAX_PATH * 2];
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (strcmp(arg, "--kernel") == 0 || strcmp(arg, "-k") == 0) {
-            if (++i >= argc) { fprintf(stderr, "Missing value for %s\n", arg); return 1; }
+            if (++i >= argc) { fprintf(stderr, "Missing value for %s\n", arg); pause_if_own_console(); return 1; }
             kernel_path = argv[i];
         } else if (strcmp(arg, "--dtb") == 0 || strcmp(arg, "-b") == 0) {
-            if (++i >= argc) { fprintf(stderr, "Missing value for %s\n", arg); return 1; }
+            if (++i >= argc) { fprintf(stderr, "Missing value for %s\n", arg); pause_if_own_console(); return 1; }
             dtb_path = argv[i];
         } else if (strcmp(arg, "--mem") == 0 || strcmp(arg, "-m") == 0) {
-            if (++i >= argc) { fprintf(stderr, "Missing value for %s\n", arg); return 1; }
+            if (++i >= argc) { fprintf(stderr, "Missing value for %s\n", arg); pause_if_own_console(); return 1; }
             long v = strtol(argv[i], NULL, 10);
             if (v < 4 || v > 1024) {
                 fprintf(stderr, "Error: --mem must be between 4 and 1024 MiB\n");
+                pause_if_own_console();
                 return 1;
             }
             mem_mb = (uint32_t)v;
@@ -207,17 +291,32 @@ int main(int argc, char **argv) {
             run_selftest = 1;
         } else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
             print_usage(argv[0]);
+            pause_if_own_console();
             return 0;
         } else {
             fprintf(stderr, "Unknown argument: %s\n", arg);
             print_usage(argv[0]);
+            pause_if_own_console();
             return 1;
         }
     }
 
     if (!run_selftest && !kernel_path) {
-        print_usage(argv[0]);
-        return 1;
+        if (resolve_default_guest(mem_mb, auto_kernel, sizeof(auto_kernel),
+                                  auto_dtb, sizeof(auto_dtb))) {
+            kernel_path = auto_kernel;
+            if (!dtb_path) {
+                dtb_path = auto_dtb;
+            }
+        } else {
+            print_usage(argv[0]);
+            fprintf(stderr,
+                    "\nError: default guest/Image and guest/rv32.dtb were not found.\n"
+                    "Run: python scripts\\prepare_guest.py --mem %u\n",
+                    mem_mb);
+            pause_if_own_console();
+            return 1;
+        }
     }
 
     rv32_vm_t vm;
@@ -226,6 +325,7 @@ int main(int argc, char **argv) {
     vm.ram = (uint8_t *)VirtualAlloc(NULL, vm.ram_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!vm.ram) {
         fprintf(stderr, "Error: VirtualAlloc failed for %u MiB RAM\n", mem_mb);
+        pause_if_own_console();
         return 1;
     }
 
@@ -239,11 +339,13 @@ int main(int argc, char **argv) {
         uint32_t kernel_end_off = 0;
         if (!load_kernel_image(&vm, kernel_path, &entry_pc, &kernel_end_off)) {
             VirtualFree(vm.ram, 0, MEM_RELEASE);
+            pause_if_own_console();
             return 1;
         }
         if (dtb_path) {
             if (!load_dtb_file(&vm, dtb_path, kernel_end_off, &dtb_addr)) {
                 VirtualFree(vm.ram, 0, MEM_RELEASE);
+                pause_if_own_console();
                 return 1;
             }
         }
@@ -264,5 +366,8 @@ int main(int argc, char **argv) {
 
     int rc = vm.exit_code;
     VirtualFree(vm.ram, 0, MEM_RELEASE);
+    if (rc != 0) {
+        pause_if_own_console();
+    }
     return rc;
 }

@@ -44,11 +44,11 @@ static void rx_push_byte(uint8_t b) {
 static DWORD WINAPI input_reader_proc(LPVOID param) {
     (void)param;
     int ctrl_a_pending = 0;
-    uint8_t ch = 0;
+    uint8_t buf[64];
     DWORD nread = 0;
 
     while (!InterlockedCompareExchange(&g_stop_reader, 0, 0)) {
-        BOOL ok = ReadFile(g_stdin, &ch, 1, &nread, NULL);
+        BOOL ok = ReadFile(g_stdin, buf, (DWORD)sizeof(buf), &nread, NULL);
         if (!ok || nread == 0) {
             if (ctrl_a_pending) {
                 rx_push_byte(0x01u);
@@ -57,23 +57,26 @@ static DWORD WINAPI input_reader_proc(LPVOID param) {
             break;
         }
 
-        if (ctrl_a_pending) {
-            ctrl_a_pending = 0;
-            if (ch == 'x' || ch == 'X') {
-                InterlockedExchange(&g_exit_requested, 1);
-                break;
-            }
-            if (ch == 0x01u) {
-                rx_push_byte(0x01u);
+        for (DWORD i = 0; i < nread; i++) {
+            uint8_t ch = buf[i];
+            if (ctrl_a_pending) {
+                ctrl_a_pending = 0;
+                if (ch == 'x' || ch == 'X') {
+                    InterlockedExchange(&g_exit_requested, 1);
+                    return 0;
+                }
+                if (ch == 0x01u) {
+                    rx_push_byte(0x01u);
+                } else {
+                    rx_push_byte(0x01u);
+                    rx_push_byte(ch);
+                }
             } else {
-                rx_push_byte(0x01u);
-                rx_push_byte(ch);
-            }
-        } else {
-            if (ch == 0x01u) {
-                ctrl_a_pending = 1;
-            } else {
-                rx_push_byte(ch);
+                if (ch == 0x01u) {
+                    ctrl_a_pending = 1;
+                } else {
+                    rx_push_byte(ch);
+                }
             }
         }
     }
@@ -105,7 +108,7 @@ void console_restore(void) {
     InterlockedExchange(&g_stop_reader, 1);
     if (g_input_thread != NULL) {
         CancelIoEx(g_stdin, NULL);
-        WaitForSingleObject(g_input_thread, 50);
+        WaitForSingleObject(g_input_thread, 20);
         CloseHandle(g_input_thread);
         g_input_thread = NULL;
     }
@@ -134,6 +137,16 @@ void console_init(void) {
     InitializeCriticalSection(&g_rx_cs);
     g_rx_cs_ready = 1;
 
+    if (GetConsoleWindow() == NULL &&
+        GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_UNKNOWN) {
+        if (AllocConsole()) {
+            FILE *dummy = NULL;
+            freopen_s(&dummy, "CONIN$", "r", stdin);
+            freopen_s(&dummy, "CONOUT$", "w", stdout);
+            freopen_s(&dummy, "CONOUT$", "w", stderr);
+        }
+    }
+
     g_stdin = GetStdHandle(STD_INPUT_HANDLE);
     g_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
 
@@ -145,14 +158,20 @@ void console_init(void) {
     if (g_stdout != INVALID_HANDLE_VALUE && GetConsoleMode(g_stdout, &g_orig_out_mode)) {
         g_out_is_console = 1;
         DWORD out_mode = g_orig_out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-        SetConsoleMode(g_stdout, out_mode);
+        if (!SetConsoleMode(g_stdout, out_mode)) {
+            SetConsoleMode(g_stdout, g_orig_out_mode | ENABLE_PROCESSED_OUTPUT);
+        }
     }
 
     if (g_stdin != INVALID_HANDLE_VALUE && GetConsoleMode(g_stdin, &g_orig_in_mode)) {
         g_in_is_console = 1;
-        DWORD in_mode = (g_orig_in_mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT))
-                      | ENABLE_VIRTUAL_TERMINAL_INPUT;
-        SetConsoleMode(g_stdin, in_mode);
+        DWORD raw_clear = ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT
+                        | ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT;
+        DWORD in_mode = (g_orig_in_mode & ~raw_clear) | ENABLE_VIRTUAL_TERMINAL_INPUT;
+        if (!SetConsoleMode(g_stdin, in_mode)) {
+            SetConsoleMode(g_stdin, g_orig_in_mode & ~raw_clear);
+        }
+        SetConsoleTitleA("AO901 - RISC-V Linux Console VM (Ctrl-A x to exit)");
     }
 
     setvbuf(stdout, NULL, _IONBF, 0);
